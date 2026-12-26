@@ -1,0 +1,6 @@
+{
+  "name": "Remix 家庭小学学练机",
+  "description": "面向小学1-6年级家庭自学的墨水屏风格纯前端学练机，支持本地数学口算、压感手写草稿、艾宾浩斯错题复习与自定义题库管理。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

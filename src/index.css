@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+/*
+ * E-Ink Hard Constraints:
+ * - Strictly monochrome: pure white (#FFFFFF), pure black (#000000), crisp gray (#555555 / #E5E5E5).
+ * - Zero animations, zero transitions, zero gradients, zero box shadows.
+ * - Max border radius 4px.
+ * - Body font size >= 24px, question stem >= 32px, button height >= 56px.
+ */
+@layer base {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    box-shadow: none !important;
+  }
+
+  html,
+  body {
+    background-color: #ffffff;
+    color: #000000;
+    font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", "Hiragino Sans GB", "Heiti SC", sans-serif;
+    font-size: 24px;
+    line-height: 1.45;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    font-size: 24px;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 3px solid #000000;
+    outline-offset: 2px;
+  }
+}
+
+.eink-btn {
+  min-height: 56px;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  background-color: #ffffff;
+  color: #000000;
+  font-size: 24px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 18px;
+  user-select: none;
+}
+
+.eink-btn:active:not(:disabled) {
+  background-color: #000000;
+  color: #ffffff;
+}
+
+.eink-btn-active {
+  background-color: #000000;
+  color: #ffffff;
+}
+
+.eink-btn:disabled {
+  border-color: #777777;
+  color: #777777;
+  background-color: #f4f4f4;
+  cursor: not-allowed;
+}
+
+.eink-panel {
+  border: 2px solid #000000;
+  border-radius: 4px;
+  background-color: #ffffff;
+}
