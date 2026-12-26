@@ -21,11 +21,48 @@ interface ScratchpadCanvasProps {
   strokes: Stroke[];
   onStrokesChange: (next: Stroke[]) => void;
   title?: string;
+  /** Pass question/item id so switching questions immediately wipes active/residual canvas state */
+  resetKey?: string;
 }
 
 function computePenWidth(pressure: number): number {
   const clamped = Math.max(0.1, Math.min(1, pressure));
   return 1.8 + clamped * 5.2;
+}
+
+function drawDotOnContext(
+  ctx: CanvasRenderingContext2D,
+  tool: 'pen' | 'eraser',
+  point: StrokePoint,
+  width: number,
+  height: number
+): void {
+  ctx.fillStyle = tool === 'eraser' ? '#FFFFFF' : '#000000';
+  const radius = tool === 'eraser' ? 12 : computePenWidth(point.pressure) * 0.5;
+  ctx.beginPath();
+  ctx.arc(point.x * width, point.y * height, radius, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawSegmentOnContext(
+  ctx: CanvasRenderingContext2D,
+  tool: 'pen' | 'eraser',
+  from: StrokePoint,
+  to: StrokePoint,
+  width: number,
+  height: number
+): void {
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = tool === 'eraser' ? '#FFFFFF' : '#000000';
+  ctx.lineWidth =
+    tool === 'eraser'
+      ? 24
+      : computePenWidth((from.pressure + to.pressure) / 2);
+  ctx.beginPath();
+  ctx.moveTo(from.x * width, from.y * height);
+  ctx.lineTo(to.x * width, to.y * height);
+  ctx.stroke();
 }
 
 function drawStrokeOnContext(
@@ -36,38 +73,20 @@ function drawStrokeOnContext(
 ): void {
   if (stroke.points.length === 0) return;
 
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = stroke.tool === 'eraser' ? '#FFFFFF' : '#000000';
-  ctx.fillStyle = stroke.tool === 'eraser' ? '#FFFFFF' : '#000000';
-
   if (stroke.points.length === 1) {
-    const p = stroke.points[0];
-    const radius =
-      stroke.tool === 'eraser' ? 12 : computePenWidth(p.pressure) * 0.5;
-    ctx.beginPath();
-    ctx.arc(p.x * width, p.y * height, radius, 0, Math.PI * 2);
-    ctx.fill();
+    drawDotOnContext(ctx, stroke.tool, stroke.points[0], width, height);
     return;
   }
 
   for (let i = 1; i < stroke.points.length; i++) {
-    const prev = stroke.points[i - 1];
-    const curr = stroke.points[i];
-    ctx.beginPath();
-    ctx.lineWidth =
-      stroke.tool === 'eraser'
-        ? 24
-        : computePenWidth((prev.pressure + curr.pressure) / 2);
-    ctx.moveTo(prev.x * width, prev.y * height);
-    ctx.lineTo(curr.x * width, curr.y * height);
-    ctx.stroke();
+    drawSegmentOnContext(ctx, stroke.tool, stroke.points[i - 1], stroke.points[i], width, height);
   }
 }
 
 export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCanvasProps>(
-  function ScratchpadCanvas({ strokes, onStrokesChange, title = '手写草稿区' }, ref) {
+  function ScratchpadCanvas({ strokes, onStrokesChange, title = '手写草稿区', resetKey }, ref) {
     const [tool, setTool] = useState<'pen' | 'eraser'>('pen');
+    const [isDrawing, setIsDrawing] = useState(false);
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -75,6 +94,9 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
     const activePointerIdRef = useRef<number | null>(null);
     const strokesRef = useRef<Stroke[]>(strokes);
     strokesRef.current = strokes;
+
+    // Track the exact stroke array committed locally by a pen stroke so we skip redundant full redraw
+    const lastLocalPenStrokesRef = useRef<Stroke[] | null>(null);
 
     const redrawAll = useCallback((list: Stroke[], active?: Stroke | null) => {
       const canvas = canvasRef.current;
@@ -89,24 +111,9 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Solid white background (optimal for e-ink)
+      // Pure solid white background (no gray grid lines, minimizes e-ink ghosting)
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, cssWidth, cssHeight);
-
-      // Subtle e-ink drafting grid lines in crisp light gray
-      ctx.strokeStyle = '#E5E5E5';
-      ctx.lineWidth = 1;
-      const step = 36;
-      ctx.beginPath();
-      for (let x = step; x < cssWidth; x += step) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, cssHeight);
-      }
-      for (let y = step; y < cssHeight; y += step) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(cssWidth, y);
-      }
-      ctx.stroke();
 
       for (const s of list) {
         drawStrokeOnContext(ctx, s, cssWidth, cssHeight);
@@ -117,7 +124,31 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       ctx.restore();
     }, []);
 
+    const drawIncremental = useCallback(
+      (strokeTool: 'pen' | 'eraser', prev: StrokePoint | null, curr: StrokePoint) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        const cssWidth = canvas.width / dpr;
+        const cssHeight = canvas.height / dpr;
+
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (prev === null) {
+          drawDotOnContext(ctx, strokeTool, curr, cssWidth, cssHeight);
+        } else {
+          drawSegmentOnContext(ctx, strokeTool, prev, curr, cssWidth, cssHeight);
+        }
+        ctx.restore();
+      },
+      []
+    );
+
     // Resize canvas cleanly while preserving normalized strokes
+    const initializedSizeRef = useRef(false);
     useEffect(() => {
       const container = containerRef.current;
       const canvas = canvasRef.current;
@@ -128,8 +159,14 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
         const width = Math.max(240, Math.floor(rect.width));
         const height = Math.max(240, Math.floor(rect.height));
         const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
+        const targetW = Math.floor(width * dpr);
+        const targetH = Math.floor(height * dpr);
+        if (initializedSizeRef.current && canvas.width === targetW && canvas.height === targetH) {
+          return;
+        }
+        initializedSizeRef.current = true;
+        canvas.width = targetW;
+        canvas.height = targetH;
         canvas.style.width = `${width}px`;
         canvas.style.height = `${height}px`;
         redrawAll(strokesRef.current, activeStrokeRef.current);
@@ -141,8 +178,25 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       return () => observer.disconnect();
     }, [redrawAll]);
 
+    // Explicitly reset active stroke and redraw when question changes
     useEffect(() => {
-      redrawAll(strokes, activeStrokeRef.current);
+      activeStrokeRef.current = null;
+      activePointerIdRef.current = null;
+      lastLocalPenStrokesRef.current = null;
+      setIsDrawing(false);
+      redrawAll(strokesRef.current, null);
+    }, [resetKey, redrawAll]);
+
+    // Redraw whenever strokes prop changes externally (undo, clear, eraser finished, question switch)
+    useEffect(() => {
+      if (lastLocalPenStrokesRef.current === strokes) {
+        lastLocalPenStrokesRef.current = null;
+        return;
+      }
+      activeStrokeRef.current = null;
+      activePointerIdRef.current = null;
+      setIsDrawing(false);
+      redrawAll(strokes, null);
     }, [strokes, redrawAll]);
 
     const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
@@ -150,7 +204,6 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       const rect = canvas.getBoundingClientRect();
       const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
       const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-      // Use real stylus pressure when available; fall back to clean 0.45 for mouse/touch
       const rawPressure =
         e.pointerType === 'pen' && e.pressure > 0
           ? e.pressure
@@ -168,15 +221,20 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       const pt = getNormalizedPoint(e);
       const nextStroke: Stroke = { tool, points: [pt] };
       activeStrokeRef.current = nextStroke;
-      redrawAll(strokesRef.current, nextStroke);
+      setIsDrawing(true);
+      // Incremental single dot draw — no full redraw
+      drawIncremental(tool, null, pt);
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (activePointerIdRef.current !== e.pointerId || !activeStrokeRef.current) return;
       e.preventDefault();
       const pt = getNormalizedPoint(e);
-      activeStrokeRef.current.points.push(pt);
-      redrawAll(strokesRef.current, activeStrokeRef.current);
+      const points = activeStrokeRef.current.points;
+      const prev = points[points.length - 1];
+      points.push(pt);
+      // Incremental segment draw (prev -> curr) — never redraw all historical strokes on move
+      drawIncremental(activeStrokeRef.current.tool, prev, pt);
     };
 
     const finishStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -185,23 +243,37 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
       const finished = activeStrokeRef.current;
       activeStrokeRef.current = null;
       activePointerIdRef.current = null;
+      setIsDrawing(false);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
         // Ignore if already released
       }
-      onStrokesChange([...strokesRef.current, finished]);
+      const nextStrokes = [...strokesRef.current, finished];
+      if (finished.tool === 'pen') {
+        // Ink is already drawn incrementally; avoid redundant full redraw when strokes prop updates
+        lastLocalPenStrokesRef.current = nextStrokes;
+      } else {
+        // Eraser finished: let strokes effect perform a clean full redraw
+        lastLocalPenStrokesRef.current = null;
+      }
+      onStrokesChange(nextStrokes);
     };
 
     const handleUndo = () => {
       if (strokes.length === 0) return;
+      lastLocalPenStrokesRef.current = null;
       onStrokesChange(strokes.slice(0, -1));
     };
 
     const handleClear = useCallback(() => {
       activeStrokeRef.current = null;
+      activePointerIdRef.current = null;
+      lastLocalPenStrokesRef.current = null;
+      setIsDrawing(false);
+      redrawAll([], null);
       onStrokesChange([]);
-    }, [onStrokesChange]);
+    }, [onStrokesChange, redrawAll]);
 
     const exportThumbnail = useCallback((): string | null => {
       const current = strokesRef.current;
@@ -294,7 +366,7 @@ export const ScratchpadCanvas = React.forwardRef<ScratchpadHandle, ScratchpadCan
             className="block w-full h-full touch-none cursor-crosshair"
             aria-label="手写草稿画板，支持压感笔与触控书写"
           />
-          {strokes.length === 0 && (
+          {strokes.length === 0 && !isDrawing && (
             <div
               className="pointer-events-none absolute inset-0 flex items-center justify-center text-[24px] text-[#777777] select-none px-4 text-center"
               aria-hidden="true"

@@ -1,4 +1,6 @@
 import type { BankQuestion, Grade, MathTopic, MistakeRecord } from '../types/study';
+import { getAllowedTopicsForGrade, isTopicAllowedForGrade } from '../logic/mathGenerator';
+import { createBackupPayload, type StudyBackupPayload } from '../logic/studyBackup';
 
 const DB_NAME = 'FamilyStudyMachineDB';
 const DB_VERSION = 1;
@@ -23,12 +25,15 @@ export function loadPracticePrefs(): PracticePrefs {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw) as Partial<PracticePrefs>;
-    const validGrade =
+    const validGrade: Grade =
       parsed.grade && [1, 2, 3, 4, 5, 6].includes(parsed.grade) ? parsed.grade : DEFAULT_PREFS.grade;
-    const validTopic =
+    const rawTopic: MathTopic =
       parsed.topic && ['add_sub', 'mul_div', 'mixed', 'two_digit_mul'].includes(parsed.topic)
         ? parsed.topic
         : DEFAULT_PREFS.topic;
+    const validTopic = isTopicAllowedForGrade(validGrade, rawTopic)
+      ? rawTopic
+      : getAllowedTopicsForGrade(validGrade)[0];
     return { grade: validGrade, topic: validTopic };
   } catch {
     return DEFAULT_PREFS;
@@ -195,4 +200,47 @@ export async function saveBankQuestion(question: BankQuestion): Promise<void> {
 
 export async function deleteBankQuestion(id: string): Promise<void> {
   await runTx(STORE_BANK, 'readwrite', (store) => store.delete(id));
+}
+
+// ==================== Backup Export / Import ====================
+
+export async function exportAllStudyData(): Promise<StudyBackupPayload> {
+  const [mistakes, questionBank] = await Promise.all([
+    getAllMistakes(),
+    getAllBankQuestions(),
+  ]);
+  return createBackupPayload(mistakes, questionBank);
+}
+
+export async function importStudyData(
+  payload: StudyBackupPayload
+): Promise<{ mistakeCount: number; bankCount: number }> {
+  const db = await openStudyDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_MISTAKES, STORE_BANK], 'readwrite');
+    const mistakeStore = tx.objectStore(STORE_MISTAKES);
+    const bankStore = tx.objectStore(STORE_BANK);
+
+    for (const m of payload.mistakes) {
+      mistakeStore.put(m);
+    }
+    for (const q of payload.questionBank) {
+      bankStore.put(q);
+    }
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('写入本地数据库失败'));
+    tx.onabort = () => reject(tx.error ?? new Error('导入事务被中止'));
+  });
+
+  try {
+    localStorage.setItem(BANK_SEEDED_KEY, '1');
+  } catch {
+    // Ignore storage error
+  }
+
+  return {
+    mistakeCount: payload.mistakes.length,
+    bankCount: payload.questionBank.length,
+  };
 }

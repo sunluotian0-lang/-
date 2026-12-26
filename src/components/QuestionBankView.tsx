@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ALL_GRADES,
   GRADE_LABELS,
@@ -9,7 +9,13 @@ import {
   type MathTopic,
   type PracticeQuestion,
 } from '../types/study';
-import { deleteBankQuestion, saveBankQuestion } from '../storage/studyDb';
+import {
+  deleteBankQuestion,
+  exportAllStudyData,
+  importStudyData,
+  saveBankQuestion,
+} from '../storage/studyDb';
+import { buildBackupFilename, parseAndValidateBackup } from '../logic/studyBackup';
 
 interface QuestionBankViewProps {
   bankQuestions: BankQuestion[];
@@ -37,6 +43,13 @@ export function QuestionBankView({
   const [formExplanation, setFormExplanation] = useState('');
   const [formError, setFormError] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const [backupNotice, setBackupNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredQuestions = useMemo(() => {
     if (gradeFilter === 'all') return bankQuestions;
@@ -123,6 +136,65 @@ export function QuestionBankView({
     onStartBankPractice(practiceList);
   };
 
+  const handleExportBackup = async () => {
+    setBackupBusy(true);
+    setBackupNotice(null);
+    try {
+      const payload = await exportAllStudyData();
+      const jsonText = JSON.stringify(payload, null, 2);
+      const filename = buildBackupFilename(new Date());
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setBackupNotice({
+        type: 'success',
+        message: `已导出学习数据备份：${filename}（错题 ${payload.mistakes.length} 条，题库 ${payload.questionBank.length} 题）。`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setBackupNotice({
+        type: 'error',
+        message: `导出失败：${msg}`,
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBackupBusy(true);
+    setBackupNotice(null);
+    try {
+      const text = await file.text();
+      const validated = parseAndValidateBackup(text);
+      const result = await importStudyData(validated);
+      await onDataChanged();
+      setBackupNotice({
+        type: 'success',
+        message: `导入成功！已合并恢复错题 ${result.mistakeCount} 条、题库 ${result.bankCount} 题。`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '备份文件格式不正确';
+      setBackupNotice({
+        type: 'error',
+        message: `导入失败：${msg}`,
+      });
+    } finally {
+      setBackupBusy(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
   return (
     <div className="min-h-screen bg-white text-black flex flex-col">
       <header className="border-b-2 border-black px-5 py-4">
@@ -160,6 +232,60 @@ export function QuestionBankView({
 
       <main className="flex-1 px-5 py-6">
         <div className="max-w-[1200px] mx-auto flex flex-col gap-6">
+          {/* Backup Export / Import Toolbar */}
+          <section
+            aria-label="学习数据备份与恢复"
+            data-testid="backup-toolbar"
+            className="eink-panel p-4 flex flex-col gap-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[24px] font-bold">
+                学习数据备份（含全部错题本与自建题库）
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={backupBusy}
+                  onClick={() => void handleExportBackup()}
+                  className="eink-btn px-6 whitespace-nowrap"
+                >
+                  导出学习数据备份
+                </button>
+                <button
+                  type="button"
+                  disabled={backupBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="eink-btn px-6 whitespace-nowrap"
+                >
+                  导入备份恢复
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  aria-label="选择学习数据备份文件"
+                  data-testid="backup-file-input"
+                  onChange={(e) => void handleImportFileChange(e)}
+                  className="sr-only"
+                />
+              </div>
+            </div>
+
+            {backupNotice && (
+              <div
+                role={backupNotice.type === 'error' ? 'alert' : 'status'}
+                data-testid="backup-notice"
+                className={`border-2 border-black rounded-[4px] px-4 py-2.5 text-[24px] font-bold ${
+                  backupNotice.type === 'error'
+                    ? 'bg-black text-white'
+                    : 'bg-[#EFEFEF] text-black'
+                }`}
+              >
+                {backupNotice.message}
+              </div>
+            )}
+          </section>
+
           {/* Add / Edit Form */}
           {showForm && (
             <form
@@ -224,7 +350,7 @@ export function QuestionBankView({
                     setFormStem(e.target.value);
                     setFormError('');
                   }}
-                  placeholder="例如：36 + 64 = ?"
+                  placeholder="例如：36 + 64 = ? 或 3/4 = ?（小数）"
                   className="min-h-[58px] border-2 border-black rounded-[4px] px-4 bg-white text-[26px]"
                 />
               </label>
@@ -238,7 +364,7 @@ export function QuestionBankView({
                     setFormAnswer(e.target.value);
                     setFormError('');
                   }}
-                  placeholder="例如：100"
+                  placeholder="例如：100、0.75、1/2 或 A"
                   className="min-h-[58px] border-2 border-black rounded-[4px] px-4 bg-white text-[26px] tabular-nums"
                 />
               </label>

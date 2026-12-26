@@ -27,7 +27,7 @@ export interface MistakeRecord {
   lastWrongAt: number;
   /** 0..4 index into REVIEW_INTERVALS_DAYS [1, 2, 4, 7, 15] */
   stage: number;
-  /** Must reach 2 consecutive correct answers to become mastered */
+  /** Must reach 4 consecutive due-review correct answers (1->2->4->7 days) to become mastered */
   consecutiveCorrect: number;
   mastered: boolean;
   /** Epoch ms when next review becomes due; null when mastered */

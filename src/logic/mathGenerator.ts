@@ -603,20 +603,160 @@ export function generateQuestionSet(
 }
 
 /**
- * Normalizes and checks whether the user's answer matches the expected answer exactly.
+ * Curriculum-aligned available math topics per grade:
+ * - Grade 1: add_sub (20以内加减) & mixed (20以内加减混合)
+ * - Grade 2: add_sub, mul_div (表内乘除), mixed
+ * - Grade 3-6: all 4 topics including two_digit_mul
+ */
+export function getAllowedTopicsForGrade(grade: Grade): MathTopic[] {
+  if (grade === 1) {
+    return ['add_sub', 'mixed'];
+  }
+  if (grade === 2) {
+    return ['add_sub', 'mul_div', 'mixed'];
+  }
+  return ['add_sub', 'mul_div', 'mixed', 'two_digit_mul'];
+}
+
+export function isTopicAllowedForGrade(grade: Grade, topic: MathTopic): boolean {
+  return getAllowedTopicsForGrade(grade).includes(topic);
+}
+
+export function getTopicDisabledHint(grade: Grade, topic: MathTopic): string | null {
+  if (isTopicAllowedForGrade(grade, topic)) {
+    return null;
+  }
+  if (topic === 'mul_div') {
+    return '二年级起开放';
+  }
+  if (topic === 'two_digit_mul') {
+    return '三年级起开放';
+  }
+  return '暂未开放';
+}
+
+export function getTopicDisplayLabel(grade: Grade, topic: MathTopic | 'custom'): string {
+  if (grade === 1 && topic === 'mixed') {
+    return '加减混合';
+  }
+  const labels: Record<MathTopic | 'custom', string> = {
+    add_sub: '加减法',
+    mul_div: '乘除法',
+    mixed: '混合运算',
+    two_digit_mul: '两位数乘法',
+    custom: '自定义题',
+  };
+  return labels[topic];
+}
+
+export type AnswerInputMode = 'integer' | 'decimal' | 'fraction' | 'text';
+
+/**
+ * Determines which input control / keypad extra keys should be shown based on the expected answer.
+ */
+export function getAnswerInputMode(correctAnswer: string): AnswerInputMode {
+  const compact = correctAnswer.trim().replace(/\s+/g, '');
+  if (!compact) return 'integer';
+  if (/^\d+$/.test(compact)) return 'integer';
+  if (/^(?:\d+\.\d*|\.\d+)$/.test(compact)) return 'decimal';
+  if (/^\d+\/\d+$/.test(compact)) return 'fraction';
+  return 'text';
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+const DECIMAL_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))$/;
+
+/**
+ * Normalizes a pure decimal/integer string to a canonical string (e.g. ".5" -> "0.5", "0.750" -> "0.75", "042" -> "42").
+ * Returns null if the input is not a valid decimal number.
+ */
+function normalizeDecimal(compact: string): string | null {
+  const m = compact.match(DECIMAL_PATTERN);
+  if (!m) return null;
+  const sign = m[1] === '-' ? '-' : '';
+  const rawInt = m[2] ?? '0';
+  const rawFrac = m[3] ?? m[4] ?? '';
+
+  const intPart = rawInt.replace(/^0+/, '') || '0';
+  const fracPart = rawFrac.replace(/0+$/, '');
+
+  if (intPart === '0' && fracPart === '') {
+    return '0';
+  }
+  return fracPart ? `${sign}${intPart}.${fracPart}` : `${sign}${intPart}`;
+}
+
+/**
+ * Parses a fraction "a/b" with non-zero integer denominator and returns reduced [numerator, denominator].
+ * Returns null if not a valid fraction or if denominator is 0.
+ */
+function parseReducedFraction(compact: string): [number, number] | null {
+  const m = compact.match(/^([+-]?\d+)\/([+-]?\d+)$/);
+  if (!m) return null;
+  let num = Number(m[1]);
+  let den = Number(m[2]);
+  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(den) || den === 0) {
+    return null;
+  }
+  if (den < 0) {
+    num = -num;
+    den = -den;
+  }
+  if (num === 0) {
+    return [0, 1];
+  }
+  const divisor = gcd(num, den);
+  return [num / divisor, den / divisor];
+}
+
+/**
+ * Normalizes and checks whether the user's answer matches the expected answer:
+ * 1. Pure numbers / decimals: numerical equivalence (e.g. '0.5' == '.5', '0.75' == '0.750', '042' == '42').
+ * 2. Fractions a/b: reduced fraction equivalence with non-zero denominator (e.g. '2/4' == '1/2').
+ * 3. Other strings: trimmed, case-insensitive comparison (e.g. 'a' == 'A').
  */
 export function checkAnswer(userAnswer: string, correctAnswer: string): boolean {
-  const cleanUser = userAnswer.trim().replace(/\s+/g, '');
-  const cleanCorrect = correctAnswer.trim().replace(/\s+/g, '');
-  if (!cleanUser) {
+  const trimmedUser = userAnswer.trim();
+  const trimmedCorrect = correctAnswer.trim();
+  if (!trimmedUser || !trimmedCorrect) {
     return false;
   }
-  if (cleanUser === cleanCorrect) {
-    return true;
+
+  const compactUser = trimmedUser.replace(/\s+/g, '');
+  const compactCorrect = trimmedCorrect.replace(/\s+/g, '');
+
+  // 1. Pure numeric (integer or decimal) comparison
+  const normUserDec = normalizeDecimal(compactUser);
+  const normCorrectDec = normalizeDecimal(compactCorrect);
+  if (normUserDec !== null && normCorrectDec !== null) {
+    return normUserDec === normCorrectDec;
   }
-  // Handle leading zeros on pure non-negative integer inputs (e.g. "05" vs "5")
-  if (/^\d+$/.test(cleanUser) && /^\d+$/.test(cleanCorrect)) {
-    return Number(cleanUser) === Number(cleanCorrect);
+
+  // 2. Fraction comparison (a/b with b !== 0)
+  const userHasSlash = compactUser.includes('/');
+  const correctHasSlash = compactCorrect.includes('/');
+  if (userHasSlash || correctHasSlash) {
+    const userFrac = parseReducedFraction(compactUser);
+    const correctFrac = parseReducedFraction(compactCorrect);
+    if (userFrac !== null && correctFrac !== null) {
+      return userFrac[0] === correctFrac[0] && userFrac[1] === correctFrac[1];
+    }
+    // Reject invalid zero-denominator fractions even if strings look alike
+    if (/^[+-]?\d+\/[+-]?0+$/.test(compactUser) || /^[+-]?\d+\/[+-]?0+$/.test(compactCorrect)) {
+      return false;
+    }
   }
-  return false;
+
+  // 3. General string comparison (ignore leading/trailing spaces and ASCII letter case)
+  return trimmedUser.toLowerCase() === trimmedCorrect.toLowerCase();
 }

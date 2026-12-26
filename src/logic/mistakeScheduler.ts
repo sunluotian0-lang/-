@@ -8,9 +8,10 @@ export const DAY_MS = 24 * 60 * 60 * 1000;
 export const REVIEW_INTERVALS_DAYS = [1, 2, 4, 7, 15] as const;
 
 /**
- * Consecutive correct answers required to mark a mistake as mastered.
+ * Consecutive due-review correct answers required to mark a mistake as mastered:
+ * 1 day -> 2 days -> 4 days -> 7 days (4th due-review correct => mastered).
  */
-export const MASTERY_STREAK_TARGET = 2;
+export const MASTERY_STREAK_TARGET = 4;
 
 export function getStageIntervalDays(stage: number): number {
   const clamped = Math.max(0, Math.min(stage, REVIEW_INTERVALS_DAYS.length - 1));
@@ -26,7 +27,30 @@ export function getStageLabel(stage: number, mastered: boolean): string {
 }
 
 /**
+ * Checks whether a mistake record is currently due for scheduled spaced repetition.
+ */
+export function isMistakeDue(record: MistakeRecord, now: number = Date.now()): boolean {
+  if (record.mastered) return false;
+  if (record.nextReviewAt === null) return true;
+  return now >= record.nextReviewAt;
+}
+
+/**
+ * Checks whether two epoch timestamps fall on the same local calendar day.
+ */
+export function isSameLocalDay(tsA: number, tsB: number): boolean {
+  const a = new Date(tsA);
+  const b = new Date(tsB);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
  * Creates a new MistakeRecord or updates an existing one when a student answers wrong in practice.
+ * Always initializes stage=0, consecutiveCorrect=0, nextReviewAt = now + 1 day.
  */
 export function buildMistakeOnWrong(
   question: Pick<PracticeQuestion, 'stem' | 'answer' | 'explanation' | 'grade' | 'topic'>,
@@ -74,45 +98,70 @@ export function buildMistakeOnWrong(
 }
 
 /**
- * Applies a review attempt result to an existing MistakeRecord.
- * - Correct: increments consecutiveCorrect. If >= 2, marks mastered = true (no longer appears).
- *   Otherwise advances review stage along [1, 2, 4, 7, 15] days and schedules nextReviewAt.
- * - Wrong: resets consecutiveCorrect to 0, resets stage to 0 (1-day interval), increments wrongCount.
+ * Applies a review attempt result to an existing MistakeRecord under strict interval rules:
+ * - Wrong (both due and early review): resets stage=0, consecutiveCorrect=0, mastered=false,
+ *   nextReviewAt = now + 1 day, increments wrongCount.
+ * - Early review (now < nextReviewAt) & Correct: practice-only reinforcement.
+ *   Does NOT change consecutiveCorrect, stage, mastered, or nextReviewAt.
+ * - Due review (now >= nextReviewAt) & Correct:
+ *   increments consecutiveCorrect and stage (capped at 4).
+ *   Advances nextReviewAt by REVIEW_INTERVALS_DAYS[nextStage] (2, 4, 7, 15 days).
+ *   Marks mastered = true and nextReviewAt = null once consecutiveCorrect reaches 4.
  */
 export function applyReviewResult(
   record: MistakeRecord,
   isCorrect: boolean,
   userAnswer: string,
   draftDataUrl: string | null,
-  now: number = Date.now()
+  now: number = Date.now(),
+  forceEarly: boolean = false
 ): MistakeRecord {
-  if (isCorrect) {
-    const nextStreak = record.consecutiveCorrect + 1;
-    const isNowMastered = nextStreak >= MASTERY_STREAK_TARGET;
-    const nextStage = Math.min(record.stage + 1, REVIEW_INTERVALS_DAYS.length - 1);
-    const nextIntervalDays = REVIEW_INTERVALS_DAYS[nextStage];
-
+  if (!isCorrect) {
     return {
       ...record,
-      consecutiveCorrect: nextStreak,
-      stage: isNowMastered ? record.stage : nextStage,
-      mastered: isNowMastered,
-      nextReviewAt: isNowMastered ? null : now + nextIntervalDays * DAY_MS,
+      lastUserAnswer: userAnswer.trim() || '未作答',
+      wrongCount: record.wrongCount + 1,
+      lastWrongAt: now,
+      lastReviewedAt: now,
+      stage: 0,
+      consecutiveCorrect: 0,
+      mastered: false,
+      nextReviewAt: now + REVIEW_INTERVALS_DAYS[0] * DAY_MS,
+      draftDataUrl: draftDataUrl ?? record.draftDataUrl,
+    };
+  }
+
+  if (record.mastered) {
+    return {
+      ...record,
       lastReviewedAt: now,
       draftDataUrl: draftDataUrl ?? record.draftDataUrl,
     };
   }
 
+  // Early review (before scheduled due time or today's immediate re-practice):
+  // do not advance mastery or schedule
+  if (forceEarly || !isMistakeDue(record, now)) {
+    return {
+      ...record,
+      lastReviewedAt: now,
+      draftDataUrl: draftDataUrl ?? record.draftDataUrl,
+    };
+  }
+
+  // Due review: advance streak & stage along [1, 2, 4, 7, 15]
+  const nextStreak = record.consecutiveCorrect + 1;
+  const nextStage = Math.min(record.stage + 1, REVIEW_INTERVALS_DAYS.length - 1);
+  const isNowMastered = nextStreak >= MASTERY_STREAK_TARGET;
+  const nextIntervalDays = REVIEW_INTERVALS_DAYS[nextStage];
+
   return {
     ...record,
-    lastUserAnswer: userAnswer.trim() || '未作答',
-    wrongCount: record.wrongCount + 1,
-    lastWrongAt: now,
+    consecutiveCorrect: nextStreak,
+    stage: nextStage,
+    mastered: isNowMastered,
+    nextReviewAt: isNowMastered ? null : now + nextIntervalDays * DAY_MS,
     lastReviewedAt: now,
-    stage: 0,
-    consecutiveCorrect: 0,
-    mastered: false,
-    nextReviewAt: now + REVIEW_INTERVALS_DAYS[0] * DAY_MS,
     draftDataUrl: draftDataUrl ?? record.draftDataUrl,
   };
 }
@@ -124,6 +173,19 @@ export function getDueMistakes(records: MistakeRecord[], now: number = Date.now(
   return records
     .filter((item) => !item.mastered && item.nextReviewAt !== null && item.nextReviewAt <= now)
     .sort((a, b) => (a.nextReviewAt ?? 0) - (b.nextReviewAt ?? 0));
+}
+
+/**
+ * Extracts unmastered mistakes whose lastWrongAt falls on the same local calendar day as `now`,
+ * ordered most-recently-wrong first so students can immediately re-practice today's mistakes.
+ */
+export function getTodayWrongMistakes(
+  records: MistakeRecord[],
+  now: number = Date.now()
+): MistakeRecord[] {
+  return records
+    .filter((item) => !item.mastered && isSameLocalDay(item.lastWrongAt, now))
+    .sort((a, b) => b.lastWrongAt - a.lastWrongAt);
 }
 
 /**

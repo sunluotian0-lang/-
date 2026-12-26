@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AppRoute, BankQuestion, MistakeRecord, PracticeQuestion } from './types/study';
 import { getAllBankQuestions, getAllMistakes } from './storage/studyDb';
-import { getDueMistakes, getUnmasteredMistakes } from './logic/mistakeScheduler';
+import {
+  getDueMistakes,
+  getTodayWrongMistakes,
+  getUnmasteredMistakes,
+} from './logic/mistakeScheduler';
 import { HomeView } from './components/HomeView';
 import { MathPracticeView } from './components/MathPracticeView';
 import { MistakeReviewView } from './components/MistakeReviewView';
@@ -22,6 +26,7 @@ export default function App() {
   const [mistakes, setMistakes] = useState<MistakeRecord[]>([]);
   const [bankQuestions, setBankQuestions] = useState<BankQuestion[]>([]);
   const [customPracticeSet, setCustomPracticeSet] = useState<PracticeQuestion[] | null>(null);
+  const [mistakeStartMode, setMistakeStartMode] = useState<'auto' | 'today'>('auto');
   const [loading, setLoading] = useState(true);
 
   const refreshLocalData = useCallback(async () => {
@@ -42,6 +47,7 @@ export default function App() {
   }, [refreshLocalData]);
 
   const dueMistakes = useMemo(() => getDueMistakes(mistakes), [mistakes]);
+  const todayWrongMistakes = useMemo(() => getTodayWrongMistakes(mistakes), [mistakes]);
   const unmasteredMistakes = useMemo(() => getUnmasteredMistakes(mistakes), [mistakes]);
   const masteredCount = useMemo(
     () => mistakes.filter((m) => m.mastered).length,
@@ -67,6 +73,12 @@ export default function App() {
         }}
         onGoMistakes={() => {
           setCustomPracticeSet(null);
+          setMistakeStartMode('auto');
+          setRoute('mistakes');
+        }}
+        onGoTodayMistakes={() => {
+          setCustomPracticeSet(null);
+          setMistakeStartMode('today');
           setRoute('mistakes');
         }}
         onDataChanged={() => {
@@ -80,9 +92,14 @@ export default function App() {
     return (
       <MistakeReviewView
         mistakes={mistakes}
-        onGoHome={() => setRoute('home')}
+        initialStartMode={mistakeStartMode}
+        onGoHome={() => {
+          setMistakeStartMode('auto');
+          setRoute('home');
+        }}
         onGoMath={() => {
           setCustomPracticeSet(null);
+          setMistakeStartMode('auto');
           setRoute('math');
         }}
         onDataChanged={refreshLocalData}
@@ -107,12 +124,19 @@ export default function App() {
   return (
     <HomeView
       dueMistakeCount={dueMistakes.length}
+      todayWrongMistakeCount={todayWrongMistakes.length}
       unmasteredMistakeCount={unmasteredMistakes.length}
       masteredMistakeCount={masteredCount}
       bankCount={bankQuestions.length}
       onNavigate={(nextRoute) => {
         setCustomPracticeSet(null);
+        setMistakeStartMode('auto');
         setRoute(nextRoute);
+      }}
+      onStartTodayMistakes={() => {
+        setCustomPracticeSet(null);
+        setMistakeStartMode('today');
+        setRoute('mistakes');
       }}
     />
   );

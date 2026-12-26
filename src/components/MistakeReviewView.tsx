@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   GRADE_LABELS,
-  TOPIC_LABELS,
   type MistakeRecord,
 } from '../types/study';
-import { checkAnswer } from '../logic/mathGenerator';
+import {
+  checkAnswer,
+  getAnswerInputMode,
+  getTopicDisplayLabel,
+} from '../logic/mathGenerator';
 import {
   applyReviewResult,
   formatDueStatus,
   formatShortDateTime,
   getDueMistakes,
   getStageLabel,
+  getTodayWrongMistakes,
   getUnmasteredMistakes,
+  isMistakeDue,
   MASTERY_STREAK_TARGET,
 } from '../logic/mistakeScheduler';
 import { deleteMistake, saveMistake } from '../storage/studyDb';
@@ -22,22 +27,30 @@ import {
   type Stroke,
 } from './ScratchpadCanvas';
 
+type ReviewMode = 'due' | 'early' | 'today';
+
 interface ReviewAttemptState {
   userAnswer: string;
   submitted: boolean;
   isCorrect: boolean;
+  wasDue: boolean;
   updatedRecord: MistakeRecord | null;
 }
 
 interface MistakeReviewViewProps {
   mistakes: MistakeRecord[];
+  initialStartMode?: 'auto' | 'today';
   onGoHome: () => void;
   onGoMath: () => void;
   onDataChanged: () => Promise<void>;
 }
 
+const TEXT_QUICK_CHOICES = ['A', 'B', 'C', 'D'] as const;
+const EMPTY_STROKES: Stroke[] = [];
+
 export function MistakeReviewView({
   mistakes,
+  initialStartMode = 'auto',
   onGoHome,
   onGoMath,
   onDataChanged,
@@ -46,6 +59,7 @@ export function MistakeReviewView({
   const [listFilter, setListFilter] = useState<'unmastered' | 'mastered' | 'all'>('unmastered');
 
   const dueMistakes = useMemo(() => getDueMistakes(mistakes), [mistakes]);
+  const todayWrongMistakes = useMemo(() => getTodayWrongMistakes(mistakes), [mistakes]);
   const unmasteredMistakes = useMemo(() => getUnmasteredMistakes(mistakes), [mistakes]);
   const masteredCount = useMemo(
     () => mistakes.filter((m) => m.mastered).length,
@@ -54,7 +68,7 @@ export function MistakeReviewView({
 
   // Active review queue snapshot so items don't jump mid-question when saved
   const [reviewQueue, setReviewQueue] = useState<MistakeRecord[]>([]);
-  const [reviewModeLabel, setReviewModeLabel] = useState<'due' | 'early'>('due');
+  const [reviewModeLabel, setReviewModeLabel] = useState<ReviewMode>('due');
   const [currentIndex, setCurrentIndex] = useState(0);
   const [attempts, setAttempts] = useState<Record<string, ReviewAttemptState>>({});
   const [strokesById, setStrokesById] = useState<Record<string, Stroke[]>>({});
@@ -71,7 +85,7 @@ export function MistakeReviewView({
   const scratchpadRef = useRef<ScratchpadHandle | null>(null);
 
   const startReviewSession = useCallback(
-    (items: MistakeRecord[], mode: 'due' | 'early') => {
+    (items: MistakeRecord[], mode: ReviewMode) => {
       setReviewQueue(items);
       setReviewModeLabel(mode);
       setCurrentIndex(0);
@@ -85,14 +99,20 @@ export function MistakeReviewView({
     []
   );
 
-  // Auto-load due queue on first visit when due mistakes exist and no session started yet
+  // Auto-load requested queue on first visit
   const initializedRef = useRef(false);
   useEffect(() => {
-    if (!initializedRef.current && dueMistakes.length > 0) {
+    if (initializedRef.current || activeTab !== 'review') return;
+    if (initialStartMode === 'today' && todayWrongMistakes.length > 0) {
+      initializedRef.current = true;
+      startReviewSession(todayWrongMistakes, 'today');
+      return;
+    }
+    if (dueMistakes.length > 0) {
       initializedRef.current = true;
       startReviewSession(dueMistakes, 'due');
     }
-  }, [dueMistakes, startReviewSession]);
+  }, [activeTab, initialStartMode, todayWrongMistakes, dueMistakes, startReviewSession]);
 
   const currentItem = reviewQueue[currentIndex] ?? null;
   const currentAttempt: ReviewAttemptState = currentItem
@@ -100,14 +120,24 @@ export function MistakeReviewView({
         userAnswer: '',
         submitted: false,
         isCorrect: false,
+        wasDue: false,
         updatedRecord: null,
       }
     : {
         userAnswer: '',
         submitted: false,
         isCorrect: false,
+        wasDue: false,
         updatedRecord: null,
       };
+
+  const answerInputMode = useMemo(
+    () => (currentItem ? getAnswerInputMode(currentItem.correctAnswer) : 'integer'),
+    [currentItem]
+  );
+  const showDecimalKey = answerInputMode === 'decimal';
+  const showFractionKey = answerInputMode === 'fraction';
+  const isTextAnswerMode = answerInputMode === 'text';
 
   const updateInput = useCallback(
     (updater: (prev: string) => string) => {
@@ -118,32 +148,39 @@ export function MistakeReviewView({
           userAnswer: '',
           submitted: false,
           isCorrect: false,
+          wasDue: false,
           updatedRecord: null,
         };
         if (existing.submitted) return prev;
+        const maxLen = isTextAnswerMode ? 32 : 16;
         return {
           ...prev,
           [currentItem.id]: {
             ...existing,
-            userAnswer: updater(existing.userAnswer).slice(0, 10),
+            userAnswer: updater(existing.userAnswer).slice(0, maxLen),
           },
         };
       });
     },
-    [currentItem]
+    [currentItem, isTextAnswerMode]
   );
 
   const handleSubmit = useCallback(async () => {
     if (!currentItem || currentAttempt.submitted) return;
     const trimmed = currentAttempt.userAnswer.trim();
     if (!trimmed) {
-      setValidationError('请先输入答案后再提交。');
+      setValidationError(
+        isTextAnswerMode ? '请先输入文字答案后再提交。' : '请先输入答案后再提交。'
+      );
       return;
     }
 
+    const now = Date.now();
     const isCorrect = checkAnswer(trimmed, currentItem.correctAnswer);
+    const forceEarly = reviewModeLabel === 'today';
+    const wasDue = !forceEarly && isMistakeDue(currentItem, now);
     const draftDataUrl = scratchpadRef.current?.exportThumbnail() ?? null;
-    const updated = applyReviewResult(currentItem, isCorrect, trimmed, draftDataUrl);
+    const updated = applyReviewResult(currentItem, isCorrect, trimmed, draftDataUrl, now, forceEarly);
 
     await saveMistake(updated);
     await onDataChanged();
@@ -154,15 +191,18 @@ export function MistakeReviewView({
         userAnswer: trimmed,
         submitted: true,
         isCorrect,
+        wasDue,
         updatedRecord: updated,
       },
     }));
     setValidationError('');
-  }, [currentItem, currentAttempt, onDataChanged]);
+  }, [currentItem, currentAttempt, isTextAnswerMode, reviewModeLabel, onDataChanged]);
 
-  // Keyboard support during review
+  // Keyboard support during review (digits, '.', '/', Backspace, Enter)
   useEffect(() => {
-    if (activeTab !== 'review' || !currentItem || sessionFinished || previewDraft) return;
+    if (activeTab !== 'review' || !currentItem || sessionFinished || previewDraft || isTextAnswerMode) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
@@ -170,6 +210,12 @@ export function MistakeReviewView({
       if (/^[0-9]$/.test(e.key)) {
         e.preventDefault();
         updateInput((p) => p + e.key);
+      } else if (e.key === '.' && showDecimalKey) {
+        e.preventDefault();
+        updateInput((p) => p + '.');
+      } else if (e.key === '/' && showFractionKey) {
+        e.preventDefault();
+        updateInput((p) => p + '/');
       } else if (e.key === 'Backspace') {
         e.preventDefault();
         updateInput((p) => p.slice(0, -1));
@@ -180,7 +226,17 @@ export function MistakeReviewView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, currentItem, sessionFinished, previewDraft, updateInput, handleSubmit]);
+  }, [
+    activeTab,
+    currentItem,
+    sessionFinished,
+    previewDraft,
+    isTextAnswerMode,
+    showDecimalKey,
+    showFractionKey,
+    updateInput,
+    handleSubmit,
+  ]);
 
   const handleDeleteRecord = async (id: string) => {
     await deleteMistake(id);
@@ -196,6 +252,13 @@ export function MistakeReviewView({
 
   const isInActiveReview =
     activeTab === 'review' && reviewQueue.length > 0 && !sessionFinished && currentItem !== null;
+
+  const modeDisplayName =
+    reviewModeLabel === 'due'
+      ? '到期复习'
+      : reviewModeLabel === 'today'
+        ? '今日当场重练'
+        : '提前复习';
 
   return (
     <div className={`min-h-screen bg-white text-black flex flex-col ${isInActiveReview ? 'pb-[152px] sm:pb-[88px]' : ''}`}>
@@ -237,12 +300,11 @@ export function MistakeReviewView({
 
           {isInActiveReview ? (
             <div className="text-[28px] font-bold tabular-nums whitespace-nowrap">
-              {reviewModeLabel === 'due' ? '到期复习' : '提前复习'} · 第 {currentIndex + 1}/
-              {reviewQueue.length} 题
+              {modeDisplayName} · 第 {currentIndex + 1}/{reviewQueue.length} 题
             </div>
           ) : (
             <div className="text-[24px] tabular-nums whitespace-nowrap">
-              今日到期 {dueMistakes.length} 题 · 待复习 {unmasteredMistakes.length} 题 · 已掌握{' '}
+              今日到期 {dueMistakes.length} 题 · 今日新错 {todayWrongMistakes.length} 题 · 已掌握{' '}
               {masteredCount} 题
             </div>
           )}
@@ -261,7 +323,8 @@ export function MistakeReviewView({
                     <section className="eink-panel p-5 flex flex-col gap-4">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[24px] text-[#333333] border-b-2 border-black pb-3 tabular-nums">
                         <span>
-                          {GRADE_LABELS[currentItem.grade]} · {TOPIC_LABELS[currentItem.topic]} ·{' '}
+                          {GRADE_LABELS[currentItem.grade]} ·{' '}
+                          {getTopicDisplayLabel(currentItem.grade, currentItem.topic)} ·{' '}
                           {getStageLabel(currentItem.stage, currentItem.mastered)} · 连续答对{' '}
                           {currentItem.consecutiveCorrect}/{MASTERY_STREAK_TARGET} 次
                         </span>
@@ -283,7 +346,8 @@ export function MistakeReviewView({
 
                       <div className="text-[24px] text-[#333333] tabular-nums">
                         上次错答：<strong>{currentItem.lastUserAnswer}</strong> · 累计答错{' '}
-                        <strong>{currentItem.wrongCount}</strong> 次
+                        <strong>{currentItem.wrongCount}</strong> 次 · 原定复习：
+                        <strong>{formatShortDateTime(currentItem.nextReviewAt)}</strong>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -294,17 +358,44 @@ export function MistakeReviewView({
                           {currentItem.stem}
                         </div>
 
-                        <div
-                          role="textbox"
-                          aria-readonly="true"
-                          aria-label="错题复习答案输入"
-                          data-testid="review-answer-display"
-                          className="min-w-[180px] flex-1 sm:flex-none sm:min-w-[200px] min-h-[58px] border-2 border-black rounded-[4px] px-4 flex items-center text-[32px] font-bold tabular-nums bg-white"
-                        >
-                          {currentAttempt.userAnswer || (
-                            <span className="text-[24px] font-normal text-[#777777]">输入答案</span>
-                          )}
-                        </div>
+                        {isTextAnswerMode ? (
+                          <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto flex-1 justify-end">
+                            <input
+                              type="text"
+                              value={currentAttempt.userAnswer}
+                              disabled={currentAttempt.submitted}
+                              aria-label="错题文字答案输入框"
+                              data-testid="review-text-input"
+                              placeholder="输入文字答案"
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updateInput(() => val);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSubmit();
+                                }
+                              }}
+                              className="min-w-[200px] flex-1 sm:max-w-[280px] min-h-[58px] border-2 border-black rounded-[4px] px-4 text-[30px] font-bold bg-white text-black"
+                            />
+                            <span className="text-[24px] text-[#333333] whitespace-nowrap">
+                              请直接输入文字答案
+                            </span>
+                          </div>
+                        ) : (
+                          <div
+                            role="textbox"
+                            aria-readonly="true"
+                            aria-label="错题复习答案输入"
+                            data-testid="review-answer-display"
+                            className="min-w-[180px] flex-1 sm:flex-none sm:min-w-[200px] min-h-[58px] border-2 border-black rounded-[4px] px-4 flex items-center text-[32px] font-bold tabular-nums bg-white"
+                          >
+                            {currentAttempt.userAnswer || (
+                              <span className="text-[24px] font-normal text-[#777777]">输入答案</span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {validationError && (
@@ -327,15 +418,31 @@ export function MistakeReviewView({
                           }`}
                         >
                           {currentAttempt.isCorrect ? (
-                            currentAttempt.updatedRecord.mastered ? (
+                            !currentAttempt.wasDue ? (
+                              reviewModeLabel === 'today' ? (
+                                <span>
+                                  ✓ 答对了！已订正，仍将在原定日期（
+                                  {formatShortDateTime(currentAttempt.updatedRecord.nextReviewAt)}
+                                  ）再次检验。
+                                </span>
+                              ) : (
+                                <span>
+                                  ✓ 答对了！已提前巩固，仍将在原定日期（
+                                  {formatShortDateTime(currentAttempt.updatedRecord.nextReviewAt)}
+                                  ）再次检验。
+                                </span>
+                              )
+                            ) : currentAttempt.updatedRecord.mastered ? (
                               <span>
-                                ✓ 答对了！已连续答对 {MASTERY_STREAK_TARGET} 次，标记为「已掌握」，后续不再出现。
+                                ✓ 答对了！已按间隔连续答对 {MASTERY_STREAK_TARGET}{' '}
+                                次，标记为「已掌握」，后续不再出现。
                               </span>
                             ) : (
                               <span>
                                 ✓ 答对了！已连续答对 {currentAttempt.updatedRecord.consecutiveCorrect}/
                                 {MASTERY_STREAK_TARGET} 次，进入「
-                                {getStageLabel(currentAttempt.updatedRecord.stage, false)}」。
+                                {getStageLabel(currentAttempt.updatedRecord.stage, false)}」，下次检验：
+                                {formatShortDateTime(currentAttempt.updatedRecord.nextReviewAt)}。
                               </span>
                             )
                           ) : (
@@ -357,18 +464,65 @@ export function MistakeReviewView({
                       )}
                     </section>
 
-                    <NumericKeypad
-                      onDigit={(d) => updateInput((p) => p + d)}
-                      onBackspace={() => updateInput((p) => p.slice(0, -1))}
-                      onClear={() => updateInput(() => '')}
-                      disabled={currentAttempt.submitted}
-                    />
+                    {isTextAnswerMode ? (
+                      <div
+                        className="flex flex-col gap-2"
+                        role="group"
+                        aria-label="文字答案快捷按键"
+                      >
+                        <div className="grid grid-cols-4 gap-2">
+                          {TEXT_QUICK_CHOICES.map((letter) => (
+                            <button
+                              key={letter}
+                              type="button"
+                              disabled={currentAttempt.submitted}
+                              onClick={() => updateInput(() => letter)}
+                              className={`eink-btn min-h-[58px] text-[28px] font-bold ${
+                                currentAttempt.userAnswer.trim().toUpperCase() === letter
+                                  ? 'eink-btn-active'
+                                  : ''
+                              }`}
+                            >
+                              {letter}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={currentAttempt.submitted}
+                            onClick={() => updateInput(() => '')}
+                            className="eink-btn min-h-[58px] text-[24px] font-bold whitespace-nowrap"
+                          >
+                            清空答案
+                          </button>
+                          <button
+                            type="button"
+                            disabled={currentAttempt.submitted}
+                            onClick={() => updateInput((p) => p.slice(0, -1))}
+                            className="eink-btn min-h-[58px] text-[24px] font-bold whitespace-nowrap"
+                          >
+                            退格
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <NumericKeypad
+                        onDigit={(d) => updateInput((p) => p + d)}
+                        onBackspace={() => updateInput((p) => p.slice(0, -1))}
+                        onClear={() => updateInput(() => '')}
+                        disabled={currentAttempt.submitted}
+                        showDecimal={showDecimalKey}
+                        showFraction={showFractionKey}
+                      />
+                    )}
                   </div>
 
                   <div className="lg:col-span-6 flex flex-col">
                     <ScratchpadCanvas
                       ref={scratchpadRef}
-                      strokes={strokesById[currentItem.id] ?? []}
+                      resetKey={currentItem.id}
+                      strokes={strokesById[currentItem.id] ?? EMPTY_STROKES}
                       onStrokesChange={(next) =>
                         setStrokesById((prev) => ({
                           ...prev,
@@ -380,10 +534,11 @@ export function MistakeReviewView({
                   </div>
                 </div>
               ) : sessionFinished ? (
-                <section className="eink-panel p-6 max-w-[900px] mx-auto flex flex-col gap-5">
+                <section className="eink-panel p-6 max-w-[920px] mx-auto flex flex-col gap-5">
                   <h2 className="text-[34px] font-bold">本轮错题复习已完成</h2>
                   <p className="text-[24px] tabular-nums">
-                    当前状态：今日已到期 <strong>{dueMistakes.length}</strong> 题 · 未掌握共{' '}
+                    当前状态：今日已到期 <strong>{dueMistakes.length}</strong> 题 · 今日新错{' '}
+                    <strong>{todayWrongMistakes.length}</strong> 题 · 未掌握共{' '}
                     <strong>{unmasteredMistakes.length}</strong> 题 · 已掌握{' '}
                     <strong>{masteredCount}</strong> 题。
                   </p>
@@ -395,6 +550,17 @@ export function MistakeReviewView({
                         className="eink-btn eink-btn-active px-6 whitespace-nowrap"
                       >
                         继续复习到期错题（{dueMistakes.length}题）
+                      </button>
+                    )}
+                    {todayWrongMistakes.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => startReviewSession(todayWrongMistakes, 'today')}
+                        className={`eink-btn px-6 whitespace-nowrap ${
+                          dueMistakes.length === 0 ? 'eink-btn-active' : ''
+                        }`}
+                      >
+                        今日错题当场重练（{todayWrongMistakes.length}题）
                       </button>
                     )}
                     {unmasteredMistakes.length > 0 && (
@@ -423,19 +589,22 @@ export function MistakeReviewView({
                   </div>
                 </section>
               ) : (
-                <section className="eink-panel p-6 max-w-[920px] mx-auto flex flex-col gap-5">
+                <section className="eink-panel p-6 max-w-[960px] mx-auto flex flex-col gap-5">
                   <h2 className="text-[34px] font-bold">
                     {dueMistakes.length > 0
                       ? `今日有 ${dueMistakes.length} 道到期错题待复习`
-                      : unmasteredMistakes.length > 0
-                        ? '今日已到期错题已全部完成'
-                        : '暂无待复习错题'}
+                      : todayWrongMistakes.length > 0
+                        ? `今日刚做错 ${todayWrongMistakes.length} 道题，可当场重练订正`
+                        : unmasteredMistakes.length > 0
+                          ? '今日已到期错题已全部完成'
+                          : '暂无待复习错题'}
                   </h2>
                   <p className="text-[24px] text-[#333333]">
-                    复习规则：错题按第 1、2、4、7、15 天间隔到期出现；连续答对 2 次后自动标记为「已掌握」，不再出现在复习队列中。
+                    复习规则：按第 1、2、4、7 天间隔到期检验，连续答对 4 次后标记为「已掌握」；提前复习与今日当场重练仅作巩固，不计入掌握进度。
                   </p>
                   <div className="text-[24px] tabular-nums">
-                    今日已到期：<strong>{dueMistakes.length}</strong> 题 · 未掌握总数：
+                    今日已到期：<strong>{dueMistakes.length}</strong> 题 · 今日新错：
+                    <strong>{todayWrongMistakes.length}</strong> 题 · 未掌握总数：
                     <strong>{unmasteredMistakes.length}</strong> 题 · 已掌握：
                     <strong>{masteredCount}</strong> 题
                   </div>
@@ -447,6 +616,18 @@ export function MistakeReviewView({
                         className="eink-btn eink-btn-active px-6 whitespace-nowrap"
                       >
                         开始复习到期错题（{dueMistakes.length}题）
+                      </button>
+                    )}
+                    {todayWrongMistakes.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="today-repractice-btn"
+                        onClick={() => startReviewSession(todayWrongMistakes, 'today')}
+                        className={`eink-btn px-6 whitespace-nowrap ${
+                          dueMistakes.length === 0 ? 'eink-btn-active' : ''
+                        }`}
+                      >
+                        今日错题当场重练（{todayWrongMistakes.length}题）
                       </button>
                     )}
                     {unmasteredMistakes.length > 0 && (
@@ -515,22 +696,35 @@ export function MistakeReviewView({
                   </button>
                 </div>
 
-                {unmasteredMistakes.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      startReviewSession(
-                        dueMistakes.length > 0 ? dueMistakes : unmasteredMistakes,
-                        dueMistakes.length > 0 ? 'due' : 'early'
-                      )
-                    }
-                    className="eink-btn eink-btn-active px-6 whitespace-nowrap"
-                  >
-                    {dueMistakes.length > 0
-                      ? `复习到期错题（${dueMistakes.length}题）`
-                      : `提前复习全部未掌握（${unmasteredMistakes.length}题）`}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {todayWrongMistakes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => startReviewSession(todayWrongMistakes, 'today')}
+                      className="eink-btn eink-btn-active px-5 whitespace-nowrap"
+                    >
+                      今日错题当场重练（{todayWrongMistakes.length}题）
+                    </button>
+                  )}
+                  {unmasteredMistakes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startReviewSession(
+                          dueMistakes.length > 0 ? dueMistakes : unmasteredMistakes,
+                          dueMistakes.length > 0 ? 'due' : 'early'
+                        )
+                      }
+                      className={`eink-btn px-5 whitespace-nowrap ${
+                        todayWrongMistakes.length === 0 ? 'eink-btn-active' : ''
+                      }`}
+                    >
+                      {dueMistakes.length > 0
+                        ? `复习到期错题（${dueMistakes.length}题）`
+                        : `提前复习全部未掌握（${unmasteredMistakes.length}题）`}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {filteredList.length === 0 ? (
@@ -555,7 +749,9 @@ export function MistakeReviewView({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-[24px] text-[#333333] tabular-nums">
-                        <span>{GRADE_LABELS[item.grade]} · {TOPIC_LABELS[item.topic]}</span>
+                        <span>
+                          {GRADE_LABELS[item.grade]} · {getTopicDisplayLabel(item.grade, item.topic)}
+                        </span>
                         <span>我的错答：<strong>{item.lastUserAnswer}</strong></span>
                         <span>正确答案：<strong>{item.correctAnswer}</strong></span>
                         <span>答错时间：{formatShortDateTime(item.lastWrongAt)}</span>

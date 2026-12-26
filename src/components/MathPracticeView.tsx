@@ -1,14 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ALL_GRADES,
   GRADE_LABELS,
   MATH_TOPICS,
-  TOPIC_LABELS,
   type Grade,
   type MathTopic,
   type PracticeQuestion,
 } from '../types/study';
-import { checkAnswer, generateQuestionSet } from '../logic/mathGenerator';
+import {
+  checkAnswer,
+  generateQuestionSet,
+  getAllowedTopicsForGrade,
+  getAnswerInputMode,
+  getTopicDisabledHint,
+  getTopicDisplayLabel,
+  isTopicAllowedForGrade,
+} from '../logic/mathGenerator';
 import { buildMistakeOnWrong } from '../logic/mistakeScheduler';
 import {
   findMistakeByStem,
@@ -35,19 +42,25 @@ interface MathPracticeViewProps {
   autoStart?: boolean;
   onGoHome: () => void;
   onGoMistakes: () => void;
+  onGoTodayMistakes?: () => void;
   onDataChanged: () => void;
 }
+
+const TEXT_QUICK_CHOICES = ['A', 'B', 'C', 'D'] as const;
+const EMPTY_STROKES: Stroke[] = [];
 
 export function MathPracticeView({
   initialCustomQuestions = null,
   autoStart = false,
   onGoHome,
   onGoMistakes,
+  onGoTodayMistakes,
   onDataChanged,
 }: MathPracticeViewProps) {
   const initialPrefs = loadPracticePrefs();
   const [grade, setGrade] = useState<Grade>(initialPrefs.grade);
   const [topic, setTopic] = useState<MathTopic>(initialPrefs.topic);
+  const [topicSwitchNotice, setTopicSwitchNotice] = useState('');
 
   const [questions, setQuestions] = useState<PracticeQuestion[]>(() => {
     if (initialCustomQuestions && initialCustomQuestions.length > 0) {
@@ -73,17 +86,32 @@ export function MathPracticeView({
 
   const handleSelectGrade = (nextGrade: Grade) => {
     setGrade(nextGrade);
-    savePracticePrefs({ grade: nextGrade, topic });
+    if (!isTopicAllowedForGrade(nextGrade, topic)) {
+      const fallbackTopic = getAllowedTopicsForGrade(nextGrade)[0];
+      setTopic(fallbackTopic);
+      savePracticePrefs({ grade: nextGrade, topic: fallbackTopic });
+      setTopicSwitchNotice(
+        `已为你切换到${GRADE_LABELS[nextGrade]}可用题型「${getTopicDisplayLabel(nextGrade, fallbackTopic)}」。`
+      );
+    } else {
+      savePracticePrefs({ grade: nextGrade, topic });
+      setTopicSwitchNotice('');
+    }
   };
 
   const handleSelectTopic = (nextTopic: MathTopic) => {
+    if (!isTopicAllowedForGrade(grade, nextTopic)) return;
     setTopic(nextTopic);
+    setTopicSwitchNotice('');
     savePracticePrefs({ grade, topic: nextTopic });
   };
 
   const startNewGeneratedSession = useCallback(
     (targetGrade: Grade, targetTopic: MathTopic) => {
-      const nextSet = generateQuestionSet(targetGrade, targetTopic, 10);
+      const safeTopic = isTopicAllowedForGrade(targetGrade, targetTopic)
+        ? targetTopic
+        : getAllowedTopicsForGrade(targetGrade)[0];
+      const nextSet = generateQuestionSet(targetGrade, safeTopic, 10);
       setIsCustomSession(false);
       setQuestions(nextSet);
       setCurrentIndex(0);
@@ -111,6 +139,14 @@ export function MathPracticeView({
         savedToMistakes: false,
       };
 
+  const answerInputMode = useMemo(
+    () => (currentQuestion ? getAnswerInputMode(currentQuestion.answer) : 'integer'),
+    [currentQuestion]
+  );
+  const showDecimalKey = answerInputMode === 'decimal';
+  const showFractionKey = answerInputMode === 'fraction';
+  const isTextAnswerMode = answerInputMode === 'text';
+
   const updateCurrentInput = useCallback(
     (updater: (prev: string) => string) => {
       if (!currentQuestion) return;
@@ -123,7 +159,8 @@ export function MathPracticeView({
           savedToMistakes: false,
         };
         if (existing.submitted) return prev;
-        const nextVal = updater(existing.userAnswer).slice(0, 10);
+        const maxLen = isTextAnswerMode ? 32 : 16;
+        const nextVal = updater(existing.userAnswer).slice(0, maxLen);
         return {
           ...prev,
           [currentQuestion.id]: {
@@ -133,7 +170,7 @@ export function MathPracticeView({
         };
       });
     },
-    [currentQuestion]
+    [currentQuestion, isTextAnswerMode]
   );
 
   const handleDigit = useCallback(
@@ -157,7 +194,9 @@ export function MathPracticeView({
 
     const trimmed = currentRecord.userAnswer.trim();
     if (!trimmed) {
-      setValidationError('请先用数字键盘输入答案后再提交。');
+      setValidationError(
+        isTextAnswerMode ? '请先输入文字答案后再提交。' : '请先输入答案后再提交。'
+      );
       return;
     }
 
@@ -192,7 +231,7 @@ export function MathPracticeView({
       },
     }));
     setValidationError('');
-  }, [currentQuestion, currentRecord, onDataChanged]);
+  }, [currentQuestion, currentRecord, isTextAnswerMode, onDataChanged]);
 
   const handlePrev = () => {
     if (currentIndex > 0) {
@@ -212,9 +251,9 @@ export function MathPracticeView({
     }
   };
 
-  // Support physical keyboard input for digits/Backspace/Enter while practicing
+  // Support physical keyboard input for digits, '.', '/', Backspace, Enter while practicing
   useEffect(() => {
-    if (!currentQuestion || showSummary) return;
+    if (!currentQuestion || showSummary || isTextAnswerMode) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
@@ -223,6 +262,12 @@ export function MathPracticeView({
       if (/^[0-9]$/.test(e.key)) {
         e.preventDefault();
         handleDigit(e.key);
+      } else if (e.key === '.' && showDecimalKey) {
+        e.preventDefault();
+        handleDigit('.');
+      } else if (e.key === '/' && showFractionKey) {
+        e.preventDefault();
+        handleDigit('/');
       } else if (e.key === 'Backspace') {
         e.preventDefault();
         handleBackspace();
@@ -234,7 +279,16 @@ export function MathPracticeView({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentQuestion, showSummary, handleDigit, handleBackspace, handleSubmit]);
+  }, [
+    currentQuestion,
+    showSummary,
+    isTextAnswerMode,
+    showDecimalKey,
+    showFractionKey,
+    handleDigit,
+    handleBackspace,
+    handleSubmit,
+  ]);
 
   // ==================== 1. Setup Screen ====================
   if (questions.length === 0) {
@@ -286,27 +340,43 @@ export function MathPracticeView({
                 第二步：选择题型
               </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {MATH_TOPICS.map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    aria-pressed={topic === t}
-                    onClick={() => handleSelectTopic(t)}
-                    className={`eink-btn min-h-[68px] whitespace-nowrap ${
-                      topic === t ? 'eink-btn-active' : ''
-                    }`}
-                  >
-                    {TOPIC_LABELS[t]}
-                  </button>
-                ))}
+                {MATH_TOPICS.map((t) => {
+                  const allowed = isTopicAllowedForGrade(grade, t);
+                  const disabledHint = getTopicDisabledHint(grade, t);
+                  const label = getTopicDisplayLabel(grade, t);
+                  return (
+                    <button
+                      key={t}
+                      type="button"
+                      disabled={!allowed}
+                      aria-pressed={allowed && topic === t}
+                      onClick={() => handleSelectTopic(t)}
+                      className={`eink-btn min-h-[68px] whitespace-nowrap ${
+                        allowed && topic === t ? 'eink-btn-active' : ''
+                      }`}
+                    >
+                      {disabledHint ? `${label}（${disabledHint}）` : label}
+                    </button>
+                  );
+                })}
               </div>
+
+              {topicSwitchNotice && (
+                <div
+                  role="status"
+                  data-testid="topic-switch-notice"
+                  className="mt-3 border-2 border-black rounded-[4px] px-4 py-2.5 bg-[#EFEFEF] text-[24px] font-bold"
+                >
+                  提示：{topicSwitchNotice}
+                </div>
+              )}
             </section>
 
             <section className="eink-panel p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="text-[24px]">
                 当前已选：
                 <strong className="font-bold">
-                  {GRADE_LABELS[grade]} · {TOPIC_LABELS[topic]}
+                  {GRADE_LABELS[grade]} · {getTopicDisplayLabel(grade, topic)}
                 </strong>
                 （共 10 题，含手写草稿板与精确判分）
               </div>
@@ -362,11 +432,22 @@ export function MathPracticeView({
                 <strong>{wrongCount}</strong> 题（错题已自动存入本地错题本）
               </div>
               <div className="flex flex-wrap gap-3">
+                {wrongCount > 0 && onGoTodayMistakes && (
+                  <button
+                    type="button"
+                    onClick={onGoTodayMistakes}
+                    className="eink-btn eink-btn-active px-6 whitespace-nowrap"
+                  >
+                    今日错题当场重练
+                  </button>
+                )}
                 {!isCustomSession && (
                   <button
                     type="button"
                     onClick={() => startNewGeneratedSession(grade, topic)}
-                    className="eink-btn eink-btn-active px-6 whitespace-nowrap"
+                    className={`eink-btn px-6 whitespace-nowrap ${
+                      wrongCount === 0 ? 'eink-btn-active' : ''
+                    }`}
                   >
                     再来一组
                   </button>
@@ -430,8 +511,10 @@ export function MathPracticeView({
   // ==================== 3. Active Question Workspace ====================
   const headerSubject = isCustomSession
     ? '题库练习'
-    : `数学口算 · ${GRADE_LABELS[grade]} · ${TOPIC_LABELS[topic]}`;
-  const currentStrokes = currentQuestion ? strokesByQuestion[currentQuestion.id] ?? [] : [];
+    : `数学口算 · ${GRADE_LABELS[grade]} · ${getTopicDisplayLabel(grade, topic)}`;
+  const currentStrokes = currentQuestion
+    ? strokesByQuestion[currentQuestion.id] ?? EMPTY_STROKES
+    : EMPTY_STROKES;
 
   return (
     <div className="min-h-screen bg-white text-black flex flex-col pb-[152px] sm:pb-[88px]">
@@ -482,17 +565,44 @@ export function MathPracticeView({
                   {currentQuestion?.stem}
                 </div>
 
-                <div
-                  role="textbox"
-                  aria-readonly="true"
-                  aria-label="当前输入的答案"
-                  data-testid="answer-display"
-                  className="min-w-[180px] flex-1 sm:flex-none sm:min-w-[200px] min-h-[58px] border-2 border-black rounded-[4px] px-4 flex items-center text-[32px] font-bold tabular-nums bg-white"
-                >
-                  {currentRecord.userAnswer || (
-                    <span className="text-[24px] font-normal text-[#777777]">输入答案</span>
-                  )}
-                </div>
+                {isTextAnswerMode ? (
+                  <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto flex-1 justify-end">
+                    <input
+                      type="text"
+                      value={currentRecord.userAnswer}
+                      disabled={currentRecord.submitted}
+                      aria-label="文字答案输入框"
+                      data-testid="answer-text-input"
+                      placeholder="输入文字答案"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        updateCurrentInput(() => val);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSubmit();
+                        }
+                      }}
+                      className="min-w-[200px] flex-1 sm:max-w-[280px] min-h-[58px] border-2 border-black rounded-[4px] px-4 text-[30px] font-bold bg-white text-black"
+                    />
+                    <span className="text-[24px] text-[#333333] whitespace-nowrap">
+                      请直接输入文字答案
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    role="textbox"
+                    aria-readonly="true"
+                    aria-label="当前输入的答案"
+                    data-testid="answer-display"
+                    className="min-w-[180px] flex-1 sm:flex-none sm:min-w-[200px] min-h-[58px] border-2 border-black rounded-[4px] px-4 flex items-center text-[32px] font-bold tabular-nums bg-white"
+                  >
+                    {currentRecord.userAnswer || (
+                      <span className="text-[24px] font-normal text-[#777777]">输入答案</span>
+                    )}
+                  </div>
+                )}
               </div>
 
               {validationError && (
@@ -536,18 +646,65 @@ export function MathPracticeView({
               )}
             </section>
 
-            <NumericKeypad
-              onDigit={handleDigit}
-              onBackspace={handleBackspace}
-              onClear={handleClearInput}
-              disabled={currentRecord.submitted}
-            />
+            {isTextAnswerMode ? (
+              <div
+                className="flex flex-col gap-2"
+                role="group"
+                aria-label="文字答案快捷按键"
+              >
+                <div className="grid grid-cols-4 gap-2">
+                  {TEXT_QUICK_CHOICES.map((letter) => (
+                    <button
+                      key={letter}
+                      type="button"
+                      disabled={currentRecord.submitted}
+                      onClick={() => updateCurrentInput(() => letter)}
+                      className={`eink-btn min-h-[58px] text-[28px] font-bold ${
+                        currentRecord.userAnswer.trim().toUpperCase() === letter
+                          ? 'eink-btn-active'
+                          : ''
+                      }`}
+                    >
+                      {letter}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={currentRecord.submitted}
+                    onClick={handleClearInput}
+                    className="eink-btn min-h-[58px] text-[24px] font-bold whitespace-nowrap"
+                  >
+                    清空答案
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentRecord.submitted}
+                    onClick={handleBackspace}
+                    className="eink-btn min-h-[58px] text-[24px] font-bold whitespace-nowrap"
+                  >
+                    退格
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <NumericKeypad
+                onDigit={handleDigit}
+                onBackspace={handleBackspace}
+                onClear={handleClearInput}
+                disabled={currentRecord.submitted}
+                showDecimal={showDecimalKey}
+                showFraction={showFractionKey}
+              />
+            )}
           </div>
 
           {/* Right Column: Pressure-Sensitive Handwriting Scratchpad */}
           <div className="lg:col-span-6 flex flex-col">
             <ScratchpadCanvas
               ref={scratchpadRef}
+              resetKey={currentQuestion?.id}
               strokes={currentStrokes}
               onStrokesChange={(next) => {
                 if (!currentQuestion) return;

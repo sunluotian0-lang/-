@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkAnswer, generateMathQuestion, generateQuestionSet } from './mathGenerator';
+import {
+  checkAnswer,
+  generateMathQuestion,
+  generateQuestionSet,
+  getAllowedTopicsForGrade,
+  getAnswerInputMode,
+  isTopicAllowedForGrade,
+} from './mathGenerator';
 import { ALL_GRADES, MATH_TOPICS } from '../types/study';
 
 /**
@@ -86,11 +93,59 @@ test('generateQuestionSet returns exactly 10 questions', () => {
   assert.equal(set.length, 10);
 });
 
-test('checkAnswer matches exact integer strings and rejects empty/wrong inputs', () => {
+test('grade-level topic restrictions match elementary school curriculum', () => {
+  assert.deepEqual(getAllowedTopicsForGrade(1), ['add_sub', 'mixed']);
+  assert.equal(isTopicAllowedForGrade(1, 'mul_div'), false);
+  assert.equal(isTopicAllowedForGrade(1, 'two_digit_mul'), false);
+
+  assert.deepEqual(getAllowedTopicsForGrade(2), ['add_sub', 'mul_div', 'mixed']);
+  assert.equal(isTopicAllowedForGrade(2, 'two_digit_mul'), false);
+
+  for (const g of [3, 4, 5, 6] as const) {
+    assert.deepEqual(getAllowedTopicsForGrade(g), ['add_sub', 'mul_div', 'mixed', 'two_digit_mul']);
+  }
+});
+
+test('checkAnswer matches integers, decimals, reduced fractions, and case-insensitive strings', () => {
+  // Integers
   assert.equal(checkAnswer('42', '42'), true);
   assert.equal(checkAnswer(' 42 ', '42'), true);
   assert.equal(checkAnswer('042', '42'), true);
   assert.equal(checkAnswer('41', '42'), false);
   assert.equal(checkAnswer('', '42'), false);
   assert.equal(checkAnswer('   ', '42'), false);
+
+  // Decimals
+  assert.equal(checkAnswer('0.5', '.5'), true);
+  assert.equal(checkAnswer('.5', '0.5'), true);
+  assert.equal(checkAnswer('0.75', '0.750'), true);
+  assert.equal(checkAnswer('0.750', '0.75'), true);
+  assert.equal(checkAnswer('1.0', '1'), true);
+  assert.equal(checkAnswer('0.75', '0.76'), false);
+  assert.equal(checkAnswer('.', '0.5'), false);
+
+  // Fractions (with gcd reduction and zero-denominator guard)
+  assert.equal(checkAnswer('2/4', '1/2'), true);
+  assert.equal(checkAnswer('6/9', '2/3'), true);
+  assert.equal(checkAnswer(' 3 / 6 ', '1/2'), true);
+  assert.equal(checkAnswer('0/5', '0/3'), true);
+  assert.equal(checkAnswer('2/3', '3/4'), false);
+  assert.equal(checkAnswer('1/0', '2/0'), false);
+  assert.equal(checkAnswer('1/0', '1/0'), false);
+  assert.equal(checkAnswer('1/0', '1/2'), false);
+
+  // Strings (trimmed, ASCII case-insensitive)
+  assert.equal(checkAnswer('a', 'A'), true);
+  assert.equal(checkAnswer('  AbC ', 'abc'), true);
+  assert.equal(checkAnswer('直角三角形', ' 直角三角形 '), true);
+  assert.equal(checkAnswer('a', 'B'), false);
+});
+
+test('getAnswerInputMode classifies integer, decimal, fraction, and text answers accurately', () => {
+  assert.equal(getAnswerInputMode('42'), 'integer');
+  assert.equal(getAnswerInputMode('0.75'), 'decimal');
+  assert.equal(getAnswerInputMode('.5'), 'decimal');
+  assert.equal(getAnswerInputMode('1/2'), 'fraction');
+  assert.equal(getAnswerInputMode('A'), 'text');
+  assert.equal(getAnswerInputMode('正方形'), 'text');
 });
